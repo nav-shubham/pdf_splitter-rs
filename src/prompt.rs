@@ -81,6 +81,33 @@ pub fn prompt_level(available_levels: &[usize]) -> Result<usize> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcrProceedChoice {
+    Yes,
+    No,
+    DisableOcr,
+}
+
+pub fn prompt_ocr_proceed() -> Result<OcrProceedChoice> {
+    loop {
+        print!("Proceed with split? (Yes / no / off to disable OCR) [Y]: ");
+        io::stdout().flush().context("Failed to flush stdout")?;
+        let mut buf = String::new();
+        let bytes = io::stdin()
+            .read_line(&mut buf)
+            .context("Failed to read from stdin")?;
+        if bytes == 0 {
+            return Ok(OcrProceedChoice::Yes);
+        }
+        match buf.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => return Ok(OcrProceedChoice::Yes),
+            "n" | "no" => return Ok(OcrProceedChoice::No),
+            "off" => return Ok(OcrProceedChoice::DisableOcr),
+            _ => println!("Please enter Y, n, or off."),
+        }
+    }
+}
+
 pub fn prompt_overwrite_action(base_dir: &Path) -> Result<OverwriteAction> {
     println!("Output folder '{}' already exists.", base_dir.display());
     loop {
