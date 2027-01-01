@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn preserves_soft_hyphen_at_line_end() {
-        let mut g_d = glyph('d', 40.0, 46.0, 10.0, 10.0, 4, false);
+        let mut g_d = glyph('d', 35.0, 41.0, 10.0, 10.0, 4, false);
         g_d.soft_hyphen_after = true;
         let glyphs = vec![
             glyph('s', 10.0, 15.0, 10.0, 10.0, 0, false),
