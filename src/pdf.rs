@@ -8,11 +8,15 @@ pub fn init_pdfium() -> Result<Pdfium> {
     let exe_dir = exe_path
         .parent()
         .context("Executable path has no parent directory")?;
-    let lib_path = Pdfium::pdfium_platform_library_name_at_path(exe_dir);
+    init_pdfium_from_dir(exe_dir)
+}
+
+pub fn init_pdfium_from_dir(dir: &Path) -> Result<Pdfium> {
+    let lib_path = Pdfium::pdfium_platform_library_name_at_path(dir);
     let bindings = Pdfium::bind_to_library(&lib_path).with_context(|| {
         format!(
             "Failed to load PDFium library from '{}'. Place {} alongside the executable.",
-            exe_dir.display(),
+            dir.display(),
             Pdfium::pdfium_platform_library_name().to_string_lossy()
         )
     })?;
@@ -36,7 +40,20 @@ mod tests {
 
     #[test]
     fn pdfium_initializes_loads_and_extracts_text() {
-        let pdfium = init_pdfium().expect("init_pdfium failed");
+        let exe_dir = std::env::current_exe()
+            .expect("current_exe")
+            .parent()
+            .expect("parent")
+            .to_path_buf();
+        let lib_name = Pdfium::pdfium_platform_library_name();
+        let lib_dir = if exe_dir.join(&lib_name).is_file() {
+            exe_dir
+        } else {
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join("debug")
+        };
+        let pdfium = init_pdfium_from_dir(&lib_dir).expect("init_pdfium_from_dir failed");
         let mut doc = pdfium.create_new_pdf().expect("create_new_pdf failed");
         let mut page = doc
             .pages_mut()
