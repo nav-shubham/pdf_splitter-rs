@@ -1,0 +1,11 @@
+/target
+*.swp
+*.bak
+.DS_Store
+Thumbs.db
+*_split/
+*_split_*/
+test_data/
+test_output/
+libpdfium.so
+pdfium.dll

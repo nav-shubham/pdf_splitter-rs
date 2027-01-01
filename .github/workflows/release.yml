@@ -1,0 +1,168 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  PDFIUM_TAG: "chromium/8179"
+  PDFIUM_LINUX_SHA256: "b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b"
+  PDFIUM_WIN_SHA256: "836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            bin: split-pdf
+            pdfium_lib: libpdfium.so
+            asset_dir: split-pdf-linux-x86_64
+            rustflags: ""
+          - name: windows-x86_64
+            os: windows-latest
+            bin: split-pdf.exe
+            pdfium_lib: pdfium.dll
+            asset_dir: split-pdf-windows-x86_64
+            rustflags: "-C target-feature=+crt-static"
+
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.name }}
+
+      - name: Install Tesseract (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+          sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng
+          tesseract --version
+
+      - name: Install Tesseract (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          choco install tesseract -y --no-progress
+          $tessDir = "C:\Program Files\Tesseract-OCR"
+          if (Test-Path $tessDir) {
+            "$tessDir" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            & "$tessDir\tesseract.exe" --version
+          } else {
+            refreshenv
+            tesseract --version
+          }
+
+      - name: Download & verify PDFium (Linux)
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          TAG_ENC="${PDFIUM_TAG//\//%2F}"
+          curl -sfL --retry 3 "https://github.com/bblanchon/pdfium-binaries/releases/download/${TAG_ENC}/pdfium-linux-x64.tgz" -o /tmp/pdfium.tgz
+          echo "${PDFIUM_LINUX_SHA256}  /tmp/pdfium.tgz" | sha256sum -c -
+          mkdir -p /tmp/pdfium target/debug target/debug/deps target/release
+          tar -xzf /tmp/pdfium.tgz -C /tmp/pdfium
+          cp /tmp/pdfium/lib/libpdfium.so target/debug/libpdfium.so
+          cp /tmp/pdfium/lib/libpdfium.so target/debug/deps/libpdfium.so
+          cp /tmp/pdfium/lib/libpdfium.so target/release/libpdfium.so
+          rm -rf /tmp/pdfium /tmp/pdfium.tgz
+
+      - name: Download & verify PDFium (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $tagEnc = $env:PDFIUM_TAG -replace '/', '%2F'
+          $url = "https://github.com/bblanchon/pdfium-binaries/releases/download/$tagEnc/pdfium-win-x64.tgz"
+          $tgz = Join-Path $env:RUNNER_TEMP "pdfium.tgz"
+          $out = Join-Path $env:RUNNER_TEMP "pdfium"
+          Invoke-WebRequest -Uri $url -OutFile $tgz
+          $actual = (Get-FileHash -Path $tgz -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:PDFIUM_WIN_SHA256.ToLowerInvariant()) {
+            throw "PDFium checksum mismatch: expected $env:PDFIUM_WIN_SHA256, got $actual"
+          }
+          New-Item -ItemType Directory -Force -Path $out, target/debug, target/debug/deps, target/release | Out-Null
+          tar -xzf $tgz -C $out
+          Copy-Item "$out/bin/pdfium.dll" target/debug/pdfium.dll -Force
+          Copy-Item "$out/bin/pdfium.dll" target/debug/deps/pdfium.dll -Force
+          Copy-Item "$out/bin/pdfium.dll" target/release/pdfium.dll -Force
+          Remove-Item $tgz, $out -Recurse -Force
+
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-24.04'
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Stage release assets
+        shell: bash
+        run: |
+          mkdir -p "dist/${{ matrix.asset_dir }}"
+          cp "target/release/${{ matrix.bin }}" "dist/${{ matrix.asset_dir }}/${{ matrix.bin }}"
+          cp "target/release/${{ matrix.pdfium_lib }}" "dist/${{ matrix.asset_dir }}/${{ matrix.pdfium_lib }}"
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_dir }}
+          path: |
+            dist/${{ matrix.asset_dir }}/${{ matrix.bin }}
+            dist/${{ matrix.asset_dir }}/${{ matrix.pdfium_lib }}
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          find split-pdf-linux-x86_64 split-pdf-windows-x86_64 -type f | sort | xargs sha256sum > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/split-pdf-linux-x86_64/split-pdf
+            dist/split-pdf-linux-x86_64/libpdfium.so
+            dist/split-pdf-windows-x86_64/split-pdf.exe
+            dist/split-pdf-windows-x86_64/pdfium.dll
+            dist/SHA256SUMS
