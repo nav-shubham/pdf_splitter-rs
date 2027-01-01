@@ -582,6 +582,9 @@ pub fn effective_ocr_dpi(width_pts: f32, height_pts: f32, requested_dpi: u32) ->
 
 /// Render a PDF page directly to binary grayscale PGM (P5) bytes in memory.
 /// Avoids temp image files and the `image` crate.
+///
+/// Renders as `BGRx` because PDFium's `FPDFBitmap_Gray` target format is a mask
+/// format that can render blank, then packs to 8-bit grayscale PGM.
 pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<u8>> {
     let w_pts = page.width().value.max(1.0);
     let h_pts = page.height().value.max(1.0);
@@ -593,7 +596,7 @@ pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<
 
     let config = PdfRenderConfig::new()
         .set_target_size(target_w, target_h)
-        .set_format(PdfBitmapFormat::Gray)
+        .set_format(PdfBitmapFormat::BGRx)
         .set_clear_color(PdfColor::WHITE)
         .use_grayscale_rendering(true)
         .render_form_data(true)
@@ -601,7 +604,7 @@ pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<
 
     let bitmap = page
         .render_with_config(&config)
-        .context("Failed to render page to grayscale bitmap")?;
+        .context("Failed to render page to bitmap")?;
 
     let width = bitmap.width() as usize;
     let height = bitmap.height() as usize;
@@ -610,28 +613,31 @@ pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<
     }
 
     let raw = bitmap.as_raw_bytes();
-    if raw.len() < width * height {
+    if raw.len() < width * height * 4 {
         anyhow::bail!(
-            "Rendered grayscale buffer too small: got {} bytes for {width}x{height}",
+            "Rendered BGRx buffer too small: got {} bytes for {width}x{height}",
             raw.len()
         );
     }
 
-    Ok(encode_pgm_p5(&raw, width, height))
+    Ok(encode_bgrx_to_pgm_p5(&raw, width, height))
 }
 
-fn encode_pgm_p5(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
+fn encode_bgrx_to_pgm_p5(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
     let stride = raw.len() / height;
     let header = format!("P5\n{width} {height}\n255\n");
     let mut pgm = Vec::with_capacity(header.len() + width * height);
     pgm.extend_from_slice(header.as_bytes());
 
-    if stride == width {
-        pgm.extend_from_slice(&raw[..width * height]);
-    } else {
-        for row in 0..height {
-            let start = row * stride;
-            pgm.extend_from_slice(&raw[start..start + width]);
+    for row in 0..height {
+        let row_start = row * stride;
+        for col in 0..width {
+            let px = row_start + col * 4;
+            let b = raw[px] as u32;
+            let g = raw[px + 1] as u32;
+            let r = raw[px + 2] as u32;
+            let luma = (299 * r + 587 * g + 114 * b + 500) / 1000;
+            pgm.push(luma as u8);
         }
     }
 
@@ -978,13 +984,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn encodes_pgm_p5_respecting_stride() {
-        // 3x2 image with stride=4 (1 padding byte per row)
-        let raw = vec![10, 20, 30, 99, 40, 50, 60, 88];
-        let pgm = encode_pgm_p5(&raw, 3, 2);
-        let expected_header = b"P5\n3 2\n255\n";
+    fn encodes_bgrx_to_pgm_p5_respecting_stride() {
+        // 2x2 BGRx image with 4 extra padding bytes per row (stride = 12).
+        let raw = vec![
+            0, 0, 0, 255, 255, 255, 255, 255, 99, 99, 99, 99, // row 0: black, white, pad
+            0, 0, 255, 255, 100, 100, 100, 255, 88, 88, 88,
+            88, // row 1: red (~76), gray(100), pad
+        ];
+        let pgm = encode_bgrx_to_pgm_p5(&raw, 2, 2);
+        let expected_header = b"P5\n2 2\n255\n";
         assert!(pgm.starts_with(expected_header));
-        assert_eq!(&pgm[expected_header.len()..], &[10, 20, 30, 40, 50, 60]);
+        assert_eq!(&pgm[expected_header.len()..], &[0, 255, 76, 100]);
     }
 
     #[test]

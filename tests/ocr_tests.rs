@@ -108,7 +108,7 @@ fn write_ocr_test_pdf(path: &Path, pages: &[PageKind<'_>]) {
                     let h = (160.0_f32 * 150.0 / 72.0).round() as i32;
                     let cfg = PdfRenderConfig::new()
                         .set_target_size(w, h)
-                        .set_format(PdfBitmapFormat::Gray)
+                        .set_format(PdfBitmapFormat::BGRx)
                         .set_clear_color(PdfColor::WHITE)
                         .use_grayscale_rendering(true);
                     let bmp = lp.render_with_config(&cfg).unwrap();
@@ -118,7 +118,16 @@ fn write_ocr_test_pdf(path: &Path, pages: &[PageKind<'_>]) {
                     let stride = raw.len() / bh;
                     let mut packed = Vec::with_capacity(bw * bh);
                     for r in 0..bh {
-                        packed.extend_from_slice(&raw[r * stride..r * stride + bw]);
+                        let rs = r * stride;
+                        for c in 0..bw {
+                            let px = rs + c * 4;
+                            let luma = (299 * raw[px + 2] as u32
+                                + 587 * raw[px + 1] as u32
+                                + 114 * raw[px] as u32
+                                + 500)
+                                / 1000;
+                            packed.push(luma as u8);
+                        }
                     }
                     Some((bw, bh, packed))
                 }
