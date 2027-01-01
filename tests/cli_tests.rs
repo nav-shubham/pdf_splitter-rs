@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::{Mutex, OnceLock};
 
 use pdfium_render::prelude::*;
 
@@ -189,13 +190,18 @@ fn ensure_pdfium_next_to_bin(bin: &Path) {
     }
 }
 
-fn pdfium_for_assert() -> Pdfium {
-    let lib_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("debug");
-    let lib_path = Pdfium::pdfium_platform_library_name_at_path(&lib_dir);
-    let bindings = Pdfium::bind_to_library(&lib_path).expect("bind pdfium for test assert");
-    Pdfium::new(bindings)
+fn with_pdfium<R>(f: impl FnOnce(&Pdfium) -> R) -> R {
+    static PDFIUM: OnceLock<Mutex<Pdfium>> = OnceLock::new();
+    let mu = PDFIUM.get_or_init(|| {
+        let lib_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("debug");
+        let lib_path = Pdfium::pdfium_platform_library_name_at_path(&lib_dir);
+        let bindings = Pdfium::bind_to_library(&lib_path).expect("bind pdfium for test assert");
+        Mutex::new(Pdfium::new(bindings))
+    });
+    let guard = mu.lock().expect("lock pdfium");
+    f(&guard)
 }
 
 fn run_cli(args: &[&str]) -> Output {
@@ -274,8 +280,6 @@ fn test_1_nested_bookmarks() {
     ];
     write_synthetic_pdf(&pdf_path, &text_refs, &outlines);
 
-    let pdfium = pdfium_for_assert();
-
     // Level 1: 3 chapters (8, 4, 3 pages)
     let out_l1 = dir.join("out_l1");
     let res1 = run_cli(&[
@@ -295,10 +299,12 @@ fn test_1_nested_bookmarks() {
     let txts_l1 = sorted_files(&out_l1.join("txt"), "txt");
     assert_eq!(pdfs_l1.len(), 3);
     assert_eq!(txts_l1.len(), 3);
-    let counts_l1: Vec<usize> = pdfs_l1
-        .iter()
-        .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
-        .collect();
+    let counts_l1: Vec<usize> = with_pdfium(|pdfium| {
+        pdfs_l1
+            .iter()
+            .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
+            .collect()
+    });
     assert_eq!(counts_l1, vec![8, 4, 3]);
 
     // Level 2: 7 chapters; Section 1.1 keeps level-3 deep dive inside (p3-5 = 3 pages)
@@ -320,11 +326,13 @@ fn test_1_nested_bookmarks() {
     let txts_l2 = sorted_files(&out_l2.join("txt"), "txt");
     assert_eq!(pdfs_l2.len(), 7);
     assert_eq!(txts_l2.len(), 7);
-    let sec_1_1_pages = pdfium
-        .load_pdf_from_file(&pdfs_l2[1], None)
-        .unwrap()
-        .pages()
-        .len();
+    let sec_1_1_pages = with_pdfium(|pdfium| {
+        pdfium
+            .load_pdf_from_file(&pdfs_l2[1], None)
+            .unwrap()
+            .pages()
+            .len()
+    });
     assert_eq!(sec_1_1_pages, 3);
 
     let _ = fs::remove_dir_all(&dir);
@@ -339,8 +347,6 @@ fn test_2_no_bookmarks_ranges() {
         .collect();
     let text_refs: Vec<Option<&str>> = texts.iter().map(|s| Some(s.as_str())).collect();
     write_synthetic_pdf(&pdf_path, &text_refs, &[]);
-
-    let pdfium = pdfium_for_assert();
 
     // 1-5,6-end
     let out_r = dir.join("out_ranges");
@@ -359,10 +365,12 @@ fn test_2_no_bookmarks_ranges() {
     );
     let pdfs_r = sorted_files(&out_r.join("pdf"), "pdf");
     assert_eq!(pdfs_r.len(), 2);
-    let counts_r: Vec<usize> = pdfs_r
-        .iter()
-        .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
-        .collect();
+    let counts_r: Vec<usize> = with_pdfium(|pdfium| {
+        pdfs_r
+            .iter()
+            .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
+            .collect()
+    });
     assert_eq!(counts_r, vec![5, 20]);
 
     // every 10
@@ -382,10 +390,12 @@ fn test_2_no_bookmarks_ranges() {
     );
     let pdfs_e = sorted_files(&out_e.join("pdf"), "pdf");
     assert_eq!(pdfs_e.len(), 3);
-    let counts_e: Vec<usize> = pdfs_e
-        .iter()
-        .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
-        .collect();
+    let counts_e: Vec<usize> = with_pdfium(|pdfium| {
+        pdfs_e
+            .iter()
+            .map(|p| pdfium.load_pdf_from_file(p, None).unwrap().pages().len() as usize)
+            .collect()
+    });
     assert_eq!(counts_e, vec![10, 10, 5]);
 
     let _ = fs::remove_dir_all(&dir);
@@ -454,15 +464,14 @@ fn test_3_invalid_and_shared_bookmarks() {
 
     let pdfs = sorted_files(&out.join("pdf"), "pdf");
     assert_eq!(pdfs.len(), 4);
-    let pdfium = pdfium_for_assert();
-    assert_eq!(
+    let shared_pages = with_pdfium(|pdfium| {
         pdfium
             .load_pdf_from_file(&pdfs[1], None)
             .unwrap()
             .pages()
-            .len(),
-        1
-    );
+            .len()
+    });
+    assert_eq!(shared_pages, 1);
 
     let _ = fs::remove_dir_all(&dir);
 }
