@@ -28,3 +28,39 @@ pub fn open_document<'a>(
         .load_pdf_from_file(path, password)
         .with_context(|| format!("Failed to open PDF '{}'", path.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::text::extract_page_text_sorted;
+
+    #[test]
+    fn pdfium_initializes_loads_and_extracts_text() {
+        let pdfium = init_pdfium().expect("init_pdfium failed");
+        let mut doc = pdfium.create_new_pdf().expect("create_new_pdf failed");
+        let mut page = doc
+            .pages_mut()
+            .create_page_at_end(PdfPagePaperSize::a4())
+            .expect("create_page_at_end failed");
+        let font = doc.fonts_mut().helvetica();
+        let mut obj =
+            PdfPageTextObject::new(&doc, "Hello PDFium 12345", font, PdfPoints::new(14.0))
+                .expect("create text object failed");
+        obj.translate(PdfPoints::new(50.0), PdfPoints::new(700.0))
+            .expect("translate failed");
+        page.objects_mut()
+            .add_text_object(obj)
+            .expect("add_text_object failed");
+
+        let bytes = doc.save_to_bytes().expect("save_to_bytes failed");
+        let loaded = pdfium
+            .load_pdf_from_byte_slice(&bytes, None)
+            .expect("reload failed");
+        let loaded_page = loaded.pages().get(0).expect("load page 0 failed");
+        let extracted = extract_page_text_sorted(&loaded_page).expect("extract failed");
+        assert!(
+            extracted.contains("Hello PDFium 12345"),
+            "unexpected extracted text: {extracted:?}"
+        );
+    }
+}
