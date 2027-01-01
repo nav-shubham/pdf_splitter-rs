@@ -25,6 +25,7 @@ pdfium-render = { version = "0.9.8", default-features = false, features = [
   "pdfium_8179",
   "thread_safe",
 ] }
+rpassword = "8.0"
 
 [profile.release]
 lto = true

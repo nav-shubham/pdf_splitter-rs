@@ -12,6 +12,7 @@ struct Glyph {
     font_size: f32,
     stream_idx: usize,
     had_space_before: bool,
+    soft_hyphen_after: bool,
 }
 
 #[derive(Debug)]
@@ -38,8 +39,17 @@ pub fn extract_page_text_sorted(page: &PdfPage<'_>) -> Result<String> {
             continue;
         };
 
+        // PDFium encodes generated line-end hyphens as U+FFFE.
+        if ch == '\u{FFFE}' {
+            if let Some(last) = glyphs.last_mut() {
+                last.soft_hyphen_after = true;
+            }
+            pending_space = true;
+            continue;
+        }
+
         // Ignore NUL and line-control characters; line breaks are reconstructed from coordinates.
-        if ch == '\0' || ch == '\r' || ch == '\n' || ch == '\u{FFFE}' {
+        if ch == '\0' || ch == '\r' || ch == '\n' {
             pending_space = true;
             continue;
         }
@@ -89,6 +99,7 @@ pub fn extract_page_text_sorted(page: &PdfPage<'_>) -> Result<String> {
             font_size: effective_fs,
             stream_idx,
             had_space_before: pending_space,
+            soft_hyphen_after: false,
         });
         pending_space = false;
     }
@@ -171,6 +182,9 @@ fn assemble_sorted_text(mut glyphs: Vec<Glyph>) -> String {
                 }
             }
             out.push(g.ch);
+            if g.soft_hyphen_after {
+                out.push('-');
+            }
             prev = Some(g);
         }
         out.push('\n');
@@ -195,7 +209,24 @@ mod tests {
             font_size: fs,
             stream_idx: idx,
             had_space_before: space,
+            soft_hyphen_after: false,
         }
+    }
+
+    #[test]
+    fn preserves_soft_hyphen_at_line_end() {
+        let mut g_d = glyph('d', 40.0, 46.0, 10.0, 10.0, 4, false);
+        g_d.soft_hyphen_after = true;
+        let glyphs = vec![
+            glyph('s', 10.0, 15.0, 10.0, 10.0, 0, false),
+            glyph('w', 15.0, 23.0, 10.0, 10.0, 1, false),
+            glyph('o', 23.0, 30.0, 10.0, 10.0, 2, false),
+            glyph('r', 30.0, 35.0, 10.0, 10.0, 3, false),
+            g_d,
+            glyph('f', 10.0, 14.0, 25.0, 10.0, 6, true),
+            glyph('o', 14.0, 20.0, 25.0, 10.0, 7, false),
+        ];
+        assert_eq!(assemble_sorted_text(glyphs), "sword-\nfo\n");
     }
 
     #[test]
