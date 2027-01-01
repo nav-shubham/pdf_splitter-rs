@@ -288,6 +288,23 @@ fn verify_tesseract_executable(path: &Path) -> Option<String> {
     Some(first_line)
 }
 
+/// Canonicalize a path while stripping Windows `\\?\` verbatim prefixes so
+/// external CLI tools like Tesseract/Leptonica accept it reliably.
+fn normalize_path(path: &Path) -> PathBuf {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(windows)]
+    {
+        let s = resolved.to_string_lossy();
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    resolved
+}
+
 /// Locate Tesseract executable in resolution order:
 /// 1. `--tesseract-path`
 /// 2. `TESSERACT_CMD` env var
@@ -331,7 +348,7 @@ pub fn find_tesseract(custom_path: Option<&Path>) -> Option<PathBuf> {
 
     for cand in candidates {
         if verify_tesseract_executable(&cand).is_some() {
-            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+            return Some(normalize_path(&cand));
         }
     }
     None
@@ -375,16 +392,29 @@ pub fn get_tessdata_candidates(
         }
     }
 
+    #[cfg(unix)]
+    {
+        for sys_dir in [
+            "/usr/share/tesseract-ocr/5/tessdata",
+            "/usr/share/tesseract-ocr/4.00/tessdata",
+            "/usr/share/tesseract-ocr/tessdata",
+            "/usr/share/tessdata",
+            "/usr/local/share/tessdata",
+        ] {
+            let p = PathBuf::from(sys_dir);
+            if p.is_dir() {
+                candidates.push(p);
+            }
+        }
+    }
+
     candidates.push(get_user_tessdata_dir());
 
     // Deduplicate while preserving order
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for c in candidates {
-        let key = fs::canonicalize(&c)
-            .unwrap_or_else(|_| c.clone())
-            .to_string_lossy()
-            .to_string();
+        let key = normalize_path(&c).to_string_lossy().to_string();
         if seen.insert(key) {
             result.push(c);
         }
@@ -404,7 +434,7 @@ pub fn find_tessdata(
                 .iter()
                 .all(|lang| c.join(format!("{lang}.traineddata")).is_file())
         {
-            return Some(fs::canonicalize(&c).unwrap_or(c));
+            return Some(normalize_path(&c));
         }
     }
     None
@@ -619,6 +649,26 @@ pub fn run_tesseract_cli(
     timeout: Duration,
     set_single_thread_omp: bool,
 ) -> (bool, String) {
+    let (ok, text, _err) = run_tesseract_cli_detailed(
+        tesseract_path,
+        tessdata_dir,
+        lang,
+        pgm_bytes,
+        timeout,
+        set_single_thread_omp,
+    );
+    (ok, text)
+}
+
+fn run_tesseract_cli_detailed(
+    tesseract_path: &Path,
+    tessdata_dir: &Path,
+    lang: &str,
+    pgm_bytes: &[u8],
+    timeout: Duration,
+    set_single_thread_omp: bool,
+) -> (bool, String, String) {
+    let mut last_err = String::new();
     for _attempt in 0..2 {
         let mut cmd = Command::new(tesseract_path);
         cmd.arg("stdin")
@@ -635,13 +685,21 @@ pub fn run_tesseract_cli(
             cmd.env("OMP_THREAD_LIMIT", "1");
         }
 
-        if let Ok((true, stdout, _)) = run_command_with_timeout(cmd, Some(pgm_bytes), timeout) {
-            let text = String::from_utf8_lossy(&stdout).into_owned();
-            return (true, text);
+        match run_command_with_timeout(cmd, Some(pgm_bytes), timeout) {
+            Ok((true, stdout, _)) => {
+                let text = String::from_utf8_lossy(&stdout).into_owned();
+                return (true, text, String::new());
+            }
+            Ok((false, _, stderr)) => {
+                last_err = String::from_utf8_lossy(&stderr).trim().to_string();
+            }
+            Err(err) => {
+                last_err = format!("{err:#}");
+            }
         }
     }
 
-    (false, String::new())
+    (false, String::new(), last_err)
 }
 
 /// Self-test: create an in-memory PDF page with 'OCR TEST 12345', render to grayscale PGM
@@ -685,7 +743,7 @@ pub fn run_self_test(
     })()
     .map_err(|e| format!("Failed to generate in-memory test page: {e:#}"))?;
 
-    let (ok, text) = run_tesseract_cli(
+    let (ok, text, err) = run_tesseract_cli_detailed(
         tesseract_path,
         tessdata_dir,
         lang,
@@ -694,7 +752,11 @@ pub fn run_self_test(
         false,
     );
     if !ok {
-        return Err("Tesseract invocation failed during self-test.".to_string());
+        return Err(if err.is_empty() {
+            "Tesseract invocation failed during self-test.".to_string()
+        } else {
+            format!("Tesseract invocation failed during self-test: {err}")
+        });
     }
     if !text.contains("12345") {
         return Err(format!(
