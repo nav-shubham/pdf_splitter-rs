@@ -50,7 +50,7 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = OcrMode::Auto)]
     ocr: OcrMode,
 
-    /// OCR language(s), e.g. 'eng' or 'eng+hin'.
+    /// OCR language(s), e.g. 'eng' or 'eng+fra'.
     #[arg(long, default_value = "eng")]
     ocr_lang: String,
 

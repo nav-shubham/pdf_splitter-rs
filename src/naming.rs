@@ -105,8 +105,8 @@ mod tests {
 
     #[test]
     fn truncates_on_char_boundaries() {
-        let devanagari = "नमस्तेभारत".repeat(20);
-        let result = sanitize_filename(&devanagari, 80);
+        let unicode = "caféΩαβγδε".repeat(20);
+        let result = sanitize_filename(&unicode, 80);
         assert!(result.chars().count() <= 80);
     }
 }

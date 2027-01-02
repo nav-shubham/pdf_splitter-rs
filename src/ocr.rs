@@ -1050,12 +1050,13 @@ mod tests {
         assert!(!is_garbage_char('\n'));
         assert!(!is_garbage_char('\t'));
         assert!(!is_garbage_char('A'));
-        assert!(!is_garbage_char('न'));
+        assert!(!is_garbage_char('é'));
+        assert!(!is_garbage_char('Ω'));
     }
 
     #[test]
     fn parses_lang_lists() {
-        assert_eq!(parse_lang_list("eng+hin"), vec!["eng", "hin"]);
+        assert_eq!(parse_lang_list("eng+fra"), vec!["eng", "fra"]);
         assert_eq!(parse_lang_list(" eng + "), vec!["eng"]);
         assert_eq!(parse_lang_list(""), vec!["eng"]);
     }
@@ -1065,7 +1066,7 @@ mod tests {
         let cmd = build_tesseract_command(
             Path::new("tesseract"),
             Path::new("/tmp/tessdata"),
-            "eng+hin",
+            "eng+fra",
             180,
             true,
         );
@@ -1089,13 +1090,13 @@ mod tests {
         fs::create_dir_all(&dir_a).unwrap();
         fs::create_dir_all(&dir_b).unwrap();
         fs::write(dir_a.join("eng.traineddata"), b"stub").unwrap();
-        fs::write(dir_b.join("hin.traineddata"), b"stub").unwrap();
+        fs::write(dir_b.join("fra.traineddata"), b"stub").unwrap();
 
-        let langs = vec!["eng".to_string(), "hin".to_string()];
+        let langs = vec!["eng".to_string(), "fra".to_string()];
         // Neither folder has both -> must not resolve when only dir_a is passed via custom_dir.
         assert!(find_tessdata(None, Some(&dir_a), &langs).is_none());
 
-        fs::write(dir_a.join("hin.traineddata"), b"stub").unwrap();
+        fs::write(dir_a.join("fra.traineddata"), b"stub").unwrap();
         let found = find_tessdata(None, Some(&dir_a), &langs).expect("should find combined folder");
         assert_eq!(found, normalize_path(&dir_a));
         let _ = fs::remove_dir_all(&base);
