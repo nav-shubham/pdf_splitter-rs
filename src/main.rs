@@ -456,6 +456,12 @@ fn run() -> Result<RunOutcome> {
                             "OCR unavailable: Tessdata folder or requested language(s) missing."
                         );
                         ocr::print_missing_languages_guidance(&req_langs);
+                        if req_langs.len() > 1 {
+                            println!(
+                                "  Note: Tesseract reads all languages from one folder; ensure every language in '{}' is in the same directory.",
+                                req_langs.join("+")
+                            );
+                        }
                         ocr_unavailable_pages.extend(all_needed_pages.iter().copied());
                         ocr_unavailable_reason =
                             Some("Tessdata folder or language missing".to_string());

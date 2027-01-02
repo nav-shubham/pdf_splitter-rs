@@ -475,6 +475,12 @@ pub fn print_missing_languages_guidance(missing_langs: &[String]) {
             target_dir.display()
         );
     }
+    if missing_langs.len() > 1 {
+        println!(
+            "  Note: Tesseract reads all languages from one folder; place every requested .traineddata file in '{}'.",
+            target_dir.display()
+        );
+    }
     if let Some(legacy_dir) = find_legacy_tessdata_dir() {
         println!(
             "  Note: Existing tessdata files were found in '{}'. Copy them to '{}'.",
@@ -580,12 +586,13 @@ pub fn effective_ocr_dpi(width_pts: f32, height_pts: f32, requested_dpi: u32) ->
     }
 }
 
-/// Render a PDF page directly to binary grayscale PGM (P5) bytes in memory.
+/// Render a PDF page directly to binary grayscale PGM (P5) bytes in memory,
+/// returning `(pgm_bytes, effective_dpi)` after applying the 5000 px long-side cap.
 /// Avoids temp image files and the `image` crate.
 ///
 /// Renders as `BGRx` because PDFium's `FPDFBitmap_Gray` target format is a mask
 /// format that can render blank, then packs to 8-bit grayscale PGM.
-pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<u8>> {
+pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<(Vec<u8>, u32)> {
     let w_pts = page.width().value.max(1.0);
     let h_pts = page.height().value.max(1.0);
     let actual_dpi = effective_ocr_dpi(w_pts, h_pts, requested_dpi);
@@ -620,7 +627,7 @@ pub fn render_page_to_pgm(page: &PdfPage<'_>, requested_dpi: u32) -> Result<Vec<
         );
     }
 
-    Ok(encode_bgrx_to_pgm_p5(&raw, width, height))
+    Ok((encode_bgrx_to_pgm_p5(&raw, width, height), actual_dpi))
 }
 
 fn encode_bgrx_to_pgm_p5(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
@@ -644,14 +651,41 @@ fn encode_bgrx_to_pgm_p5(raw: &[u8], width: usize, height: usize) -> Vec<u8> {
     pgm
 }
 
+fn build_tesseract_command(
+    tesseract_path: &Path,
+    tessdata_dir: &Path,
+    lang: &str,
+    dpi: u32,
+    set_single_thread_omp: bool,
+) -> Command {
+    let mut cmd = Command::new(tesseract_path);
+    cmd.arg("stdin")
+        .arg("stdout")
+        .arg("-l")
+        .arg(lang)
+        .arg("--tessdata-dir")
+        .arg(tessdata_dir)
+        .arg("--psm")
+        .arg("3")
+        .arg("--dpi")
+        .arg(dpi.max(1).to_string())
+        .env("TESSDATA_PREFIX", tessdata_dir);
+
+    if set_single_thread_omp {
+        cmd.env("OMP_THREAD_LIMIT", "1");
+    }
+    cmd
+}
+
 /// Call Tesseract CLI directly via `Command` arguments (never through a shell).
-/// Sends grayscale PGM to `stdin` and reads UTF-8 text from `stdout`.
-/// Retries once on failure/timeout.
+/// Sends grayscale PGM to `stdin` with explicit `--dpi` (since PGM stores none)
+/// and reads UTF-8 text from `stdout`. Retries once on failure/timeout.
 pub fn run_tesseract_cli(
     tesseract_path: &Path,
     tessdata_dir: &Path,
     lang: &str,
     pgm_bytes: &[u8],
+    dpi: u32,
     timeout: Duration,
     set_single_thread_omp: bool,
 ) -> (bool, String) {
@@ -660,6 +694,7 @@ pub fn run_tesseract_cli(
         tessdata_dir,
         lang,
         pgm_bytes,
+        dpi,
         timeout,
         set_single_thread_omp,
     );
@@ -671,25 +706,19 @@ fn run_tesseract_cli_detailed(
     tessdata_dir: &Path,
     lang: &str,
     pgm_bytes: &[u8],
+    dpi: u32,
     timeout: Duration,
     set_single_thread_omp: bool,
 ) -> (bool, String, String) {
     let mut last_err = String::new();
     for _attempt in 0..2 {
-        let mut cmd = Command::new(tesseract_path);
-        cmd.arg("stdin")
-            .arg("stdout")
-            .arg("-l")
-            .arg(lang)
-            .arg("--tessdata-dir")
-            .arg(tessdata_dir)
-            .arg("--psm")
-            .arg("3")
-            .env("TESSDATA_PREFIX", tessdata_dir);
-
-        if set_single_thread_omp {
-            cmd.env("OMP_THREAD_LIMIT", "1");
-        }
+        let cmd = build_tesseract_command(
+            tesseract_path,
+            tessdata_dir,
+            lang,
+            dpi,
+            set_single_thread_omp,
+        );
 
         match run_command_with_timeout(cmd, Some(pgm_bytes), timeout) {
             Ok((true, stdout, _)) => {
@@ -716,7 +745,7 @@ pub fn run_self_test(
     tessdata_dir: &Path,
     lang: &str,
 ) -> Result<(), String> {
-    let pgm_bytes = (|| -> Result<Vec<u8>> {
+    let (pgm_bytes, actual_dpi) = (|| -> Result<(Vec<u8>, u32)> {
         let mut doc = pdfium
             .create_new_pdf()
             .context("Failed to create in-memory self-test PDF")?;
@@ -754,6 +783,7 @@ pub fn run_self_test(
         tessdata_dir,
         lang,
         &pgm_bytes,
+        actual_dpi,
         SELF_TEST_TIMEOUT,
         false,
     );
@@ -801,7 +831,7 @@ pub fn batch_ocr_pages(
     let set_single_thread_omp = workers > 1;
     let total = to_process.len();
 
-    let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>)>(max_in_flight);
+    let (job_tx, job_rx) = mpsc::sync_channel::<(usize, Vec<u8>, u32)>(max_in_flight);
     let shared_rx = Arc::new(Mutex::new(job_rx));
     let (res_tx, res_rx) = mpsc::channel::<(usize, bool, String)>();
 
@@ -819,7 +849,7 @@ pub fn batch_ocr_pages(
                 };
                 guard.recv()
             };
-            let Ok((page_num, pgm_bytes)) = job else {
+            let Ok((page_num, pgm_bytes, actual_dpi)) = job else {
                 break;
             };
             let (ok, text) = run_tesseract_cli(
@@ -827,6 +857,7 @@ pub fn batch_ocr_pages(
                 &data,
                 &lang,
                 &pgm_bytes,
+                actual_dpi,
                 OCR_PAGE_TIMEOUT,
                 set_single_thread_omp,
             );
@@ -850,12 +881,12 @@ pub fn batch_ocr_pages(
             .pages()
             .get((page_num - 1) as PdfPageIndex)
             .with_context(|| format!("Failed to load page {page_num} for OCR"))?;
-        let pgm = render_page_to_pgm(&page, ocr_dpi)
+        let (pgm, actual_dpi) = render_page_to_pgm(&page, ocr_dpi)
             .with_context(|| format!("Failed to render page {page_num} for OCR"))?;
 
         // Bounded queue blocks here once `2 * workers` pages are buffered/in flight,
         // preventing large scanned books from piling up in memory.
-        if job_tx.send((page_num, pgm)).is_err() {
+        if job_tx.send((page_num, pgm, actual_dpi)).is_err() {
             break;
         }
     }
@@ -941,10 +972,17 @@ pub fn run_check_ocr(
 
     if !missing_langs.is_empty() {
         println!(
-            "FAIL Requested language(s) missing: {}",
+            "FAIL Requested language(s) missing from '{}': {}",
+            data_dir.display(),
             missing_langs.join(", ")
         );
         print_missing_languages_guidance(&missing_langs);
+        if req_langs.len() > 1 {
+            println!(
+                "  Note: Tesseract reads all languages from one folder; ensure every file in '{}' is in the same directory.",
+                req_langs.join("+")
+            );
+        }
         all_passed = false;
     } else {
         println!(
@@ -1020,6 +1058,47 @@ mod tests {
         assert_eq!(parse_lang_list("eng+hin"), vec!["eng", "hin"]);
         assert_eq!(parse_lang_list(" eng + "), vec!["eng"]);
         assert_eq!(parse_lang_list(""), vec!["eng"]);
+    }
+
+    #[test]
+    fn tesseract_command_includes_effective_dpi() {
+        let cmd = build_tesseract_command(
+            Path::new("tesseract"),
+            Path::new("/tmp/tessdata"),
+            "eng+hin",
+            180,
+            true,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args
+            .iter()
+            .position(|a| a == "--dpi")
+            .expect("missing --dpi argument");
+        assert_eq!(args.get(pos + 1).map(String::as_str), Some("180"));
+    }
+
+    #[test]
+    fn find_tessdata_requires_all_languages_in_same_dir() {
+        let base = env::temp_dir().join(format!("split_pdf_tess_same_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("a");
+        let dir_b = base.join("b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::write(dir_a.join("eng.traineddata"), b"stub").unwrap();
+        fs::write(dir_b.join("hin.traineddata"), b"stub").unwrap();
+
+        let langs = vec!["eng".to_string(), "hin".to_string()];
+        // Neither folder has both -> must not resolve when only dir_a is passed via custom_dir.
+        assert!(find_tessdata(None, Some(&dir_a), &langs).is_none());
+
+        fs::write(dir_a.join("hin.traineddata"), b"stub").unwrap();
+        let found = find_tessdata(None, Some(&dir_a), &langs).expect("should find combined folder");
+        assert_eq!(found, normalize_path(&dir_a));
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
